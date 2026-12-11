@@ -1,0 +1,83 @@
+name: Cloud Build APK
+on:
+  push:
+    branches:
+      - "main"
+      - "master"
+      - "build-*"
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak ZIP Proyek
+        run: |
+          rm -rf _proj && mkdir -p _proj
+          Z=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+          test -n "$Z"
+          unzip -o "$Z" -d _proj
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+      - name: Build Debug APK
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          CFG=$(find _proj -maxdepth 4 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) | head -n 1)
+          if [ -n "$CFG" ]; then
+            DIR=$(dirname "$CFG")
+          else
+            APPB=$(find _proj -maxdepth 4 -path "*/app/build.gradle*" | head -n 1)
+            if [ -z "$APPB" ]; then
+              echo "::error::Struktur proyek Android (settings.gradle / app/build.gradle) tidak ditemukan di dalam ZIP"
+              exit 1
+            fi
+            DIR=$(dirname "$(dirname "$APPB")")
+            printf 'pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = "App"\ninclude(":app")\n' > "$DIR/settings.gradle.kts"
+          fi
+          cd "$DIR"
+          rm -f local.properties
+          if [ ! -f gradle.properties ]; then
+            printf 'android.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx2048m\n' > gradle.properties
+          else
+            grep -q "android.useAndroidX" gradle.properties || printf '\nandroid.useAndroidX=true\n' >> gradle.properties
+            grep -q "android.enableJetifier" gradle.properties || printf 'android.enableJetifier=true\n' >> gradle.properties
+          fi
+          MAN="app/src/main/AndroidManifest.xml"
+          if [ -f "$MAN" ]; then
+            for PAIR in "mipmap:ic_launcher" "mipmap:ic_launcher_round" "drawable:ic_launcher"; do
+              TY=${PAIR%%:*}
+              NM=${PAIR##*:}
+              if grep -q "@$TY/$NM" "$MAN" && ! find app/src/main/res -name "$NM.*" 2>/dev/null | grep -q .; then
+                mkdir -p "app/src/main/res/$TY"
+                printf '<?xml version="1.0" encoding="utf-8"?><vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108"><path android:fillColor="#111114" android:pathData="M0,0h108v108h-108z"/><path android:fillColor="#FAFAFA" android:pathData="M34,28h12v52h-12z M62,28h12v52h-12z M44,48h20v12h-20z"/></vector>\n' > "app/src/main/res/$TY/$NM.xml"
+              fi
+            done
+          fi
+          if ! gradle assembleDebug --no-daemon 2>&1 | tee /tmp/gradle.log; then
+            ERR=$(grep -iE 'e: |error:|FAILURE:|What went wrong|Execution failed|Could not|Unresolved|Exception' /tmp/gradle.log | tail -n 25 | tr '\n' ' | ')
+            if [ -z "$ERR" ]; then ERR=$(tail -n 25 /tmp/gradle.log | tr '\n' ' | '); fi
+            echo "::error::$ERR"
+            exit 1
+          fi
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          APK=$(find _proj -path "*/build/outputs/apk/debug/*.apk" | head -n 1)
+          if [ -z "$APK" ]; then APK=$(find _proj -name "*.apk" | head -n 1); fi
+          test -n "$APK"
+          BR="${GITHUB_REF_NAME}"
+          if [[ "$BR" == build-* ]]; then TAG="apk-${BR#build-}"; else TAG="latest-build"; fi
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" "$APK" --title "Build $TAG" --notes "Auto build"
